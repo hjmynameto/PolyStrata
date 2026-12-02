@@ -3067,6 +3067,11 @@ __global__ void conv4_state_kernel(const float* __restrict__ x, float* __restric
     st[2] = d;
 }
 
+// Which key head a value head reads.  0: h % k_heads (Qwen3.5 and 3.6, whose value heads a converter has put in that order);
+// n > 0: h / n (Qwen3-Next, whose value heads are grouped by key head: llama.cpp repeats each key head n times in a row).
+__constant__ int c_gdn_group = 0;
+__device__ __forceinline__ int gdn_key_head(int h, int k_heads) { return c_gdn_group > 0 ? h / c_gdn_group : h % k_heads; }
+
 // The gated delta net's step, in four launches.  A token's queries and keys are normed without the state, its
 // decay and its share of the error are a head's alone, and its output is normed without the tokens after it: all
 // of that is done for every token at once, and only the state's update walks the tokens.
@@ -3119,7 +3124,7 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
                                                float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                                                float* __restrict__ snap, size_t stride, unsigned snaps) {
     const int per_head = dim / int(blockDim.x / WARP);   // blocks a head
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, k_heads);
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
     const int lane = threadIdx.x & (WARP - 1);
     if (j >= dim) return;   // a whole warp: the last block of a head whose columns do not fill it
@@ -3168,7 +3173,7 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                                                    float* __restrict__ snap, size_t stride, unsigned snaps) {
     const int per_head = dim / int(blockDim.x / WARP);
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, k_heads);
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
     const int lane = threadIdx.x & (WARP - 1);
     if (j >= dim) return;
@@ -3291,7 +3296,7 @@ __global__ void gdn_block_weights_kernel(const float* __restrict__ qkv, const fl
     float* q = sh;                      // rows * dim
     float* k = q + size_t(rows) * dim;  // rows * dim
     float* sc = k + size_t(rows) * dim; // rows * (rows + 1)
-    const int h = blockIdx.x, hk = h % k_heads, wide = rows + 1;
+    const int h = blockIdx.x, hk = gdn_key_head(h, k_heads), wide = rows + 1;
     const size_t keys = size_t(dim) * k_heads, row_n = 2 * keys + size_t(dim) * n_head;
     for (int at = threadIdx.x; at < rows * dim; at += blockDim.x) {
         const int r = at / dim, i = at % dim;
@@ -3328,7 +3333,7 @@ __global__ void gdn_block_out_kernel(const float* __restrict__ qkv, const float*
                                      const float* __restrict__ s, const float* __restrict__ w,
                                      float* __restrict__ out, int dim, int n_head, int k_heads, int rows) {
     const int per_head = dim / int(blockDim.x / WARP);
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, k_heads);
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
     const int lane = threadIdx.x & (WARP - 1);
     if (j >= dim) return;
@@ -5458,6 +5463,11 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
     return true;
 }
 #endif
+
+void gdn_key_group(int per) {
+    if (const cudaError_t e = cudaMemcpyToSymbol(c_gdn_group, &per, sizeof per); e != cudaSuccess)
+        throw std::runtime_error(std::string("gdn_key_group: ") + cudaGetErrorString(e));
+}
 
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,

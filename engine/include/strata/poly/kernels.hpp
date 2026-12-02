@@ -562,6 +562,8 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
 /// first, advanced here by `rows` tokens.  snap, stride, snaps: as conv4_silu's.
 void shortconv(const float* bcx, float* state, const float* w, float* out, int channels, int rows, void* stream,
                float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+/// 0 (the default): value head h reads key head h % k_heads; n > 0: key head h / n (Qwen3-Next).  Set once, after the card is chosen.
+void gdn_key_group(int per);
 /// The delta-rule step of every value head and its gated output, token after token: ggml's gated_delta_net op
 /// with one decay a head.  qkv: a token's conv outputs, the k_heads key heads' q, their k, then the n_head value
 /// heads' v, dim values each; value head h reads key head h % k_heads.  alpha and beta: n_head a token, as their

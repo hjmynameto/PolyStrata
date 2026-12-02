@@ -104,6 +104,8 @@ void Qwen35::load_geometry() {
     // the kernel turns every pair by the position: that is wrong for a pair the sections leave to the spare axis.
     // Clover reads no pictures and its file has no sections: every pair turns by the position, as a text token's do.
     clover_ = gg_->get("general.architecture")->s == "clover_moe";
+    qnext_ = gg_->get("general.architecture")->s == "qwen3next";
+    if (qnext_) gdn_key_group(shape_i("ssm.time_step_rank") / shape_i("ssm.group_count"));   // value head h reads key head h / (v/k)
     if (clover_) {
         // the token its block of guesses is filled with, and the share of the block's routing its experts are
         // chosen from
@@ -112,7 +114,7 @@ void Qwen35::load_geometry() {
         const MetaValue* on = find("moe_block_coreset_enabled");
         const MetaValue* share = find("moe_block_coreset_top_p");
         coreset_ = on && on->u && share && share->is_num() ? (float) share->num() : 0.f;
-    } else {
+    } else if (!qnext_) {   // Qwen3-Next: a plain rotary embedding, every pair turns by the position (as a text token's do)
         const MetaValue* sec = find("rope.dimension_sections");
         need(sec && sec->type == MetaType::ARRAY && sec->items.size() >= 3, "no rope.dimension_sections");
         int sections[4] = {}, covered = 0;
@@ -152,8 +154,22 @@ void Qwen35::load_layer(int il) {
         B.a = clover_ ? upload(tensor(il, "ssm_a"), blk(il, "ssm_a"), v_heads_, 1, kF32,
                                [](float a) { return -std::exp(a); })
                       : f32("ssm_a", v_heads_);
-        B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
-        B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
+        if (qnext_ && !tensor(il, "ssm_alpha.weight")) {
+            // ssm_ba: per key head, its beta rows then its alpha rows (llama.cpp's qwen3next graph); the engine's value head h
+            // is the (h % per)-th of key head h / per
+            const int per = v_heads_ / k_heads_;
+            std::vector<int> beta_rows, alpha_rows;
+            for (int h = 0; h < v_heads_; ++h) {
+                beta_rows.push_back((h / per) * 2 * per + h % per);
+                alpha_rows.push_back((h / per) * 2 * per + per + h % per);
+            }
+            const TensorInfo* ba = tensor(il, "ssm_ba.weight");
+            B.alpha = upload_row_pick(ba, blk(il, "ssm_ba.weight"), n_embd_, alpha_rows);
+            B.beta = upload_row_pick(ba, blk(il, "ssm_ba.weight"), n_embd_, beta_rows);
+        } else {
+            B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
+            B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
+        }
         B.o_norm = f32("ssm_norm.weight", s_dim_);
         B.wo = mat("ssm_out.weight", d_inner_, n_embd_);
         if (mask_ >= 0) {
@@ -755,7 +771,7 @@ void Qwen35::gdn(Block& B, int n) {
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #ifdef STRATA_POLY_GDN_MMA
-        if (!(gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
+        if (!(gdn_mma_.enabled() && !qnext_ && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
                                           s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
 #endif
         gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,

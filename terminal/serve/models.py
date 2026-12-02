@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 BACKENDS = {
     "glm5-next": "glm5-next", "glm5next": "glm5-next",
     "qwen35moe": "qwen35moe",
+    "qwen3next": "qwen3next",   # Qwen3-Next: qwen35moe's layers (poly/qwen35.cpp, qnext_), its beta/alpha in one tensor
     "clover_moe": "clover_moe",
     "gemma4": "gemma4",
     "deepseek4": "deepseek4",

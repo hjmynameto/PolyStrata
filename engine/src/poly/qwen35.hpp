@@ -136,6 +136,7 @@ private:
     const int32_t* turns(int64_t pos, int n, int64_t* first);
 
     std::vector<Block> blocks_;   ///< one a layer of layers_
+    bool qnext_ = false;          ///< a Qwen3-Next file (architecture qwen3next): no rope sections (text only), beta and alpha in one tensor (ssm_ba)
     bool clover_ = false;         ///< a Clover file (architecture clover_moe): text only, its ssm_a is A_log itself
     int mask_ = -1;               ///< Clover's mask token, which its block of guesses is filled with; -1: no block
     float coreset_ = 0.f;         ///< Clover: a block's tokens choose among the experts of this share of its weight
