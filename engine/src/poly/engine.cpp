@@ -4484,7 +4484,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     }
 #endif
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
-    const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
+    // Qwen3-Next (qwen3next) is the same layers as qwen35moe with a few tensors named and packed differently (Qwen35)
+    const bool qwen35 = name == "qwen35moe" || name == "clover_moe" || name == "qwen3next";
     const bool qwen4 = name == "qwen4exp";
     if (!o.ple_gguf.empty() && !qwen4)
         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
@@ -4835,6 +4836,31 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_ && dense_tc_) dense_tc_->note((int) d.type, (int) d.n_in, (int) d.n_out);
 #endif
+    return d;
+}
+
+// A matrix made of chosen rows of another one (n_in values a row, rows[] the source rows in the order they go).
+// Qwen3-Next keeps a GDN layer's beta and alpha projections in ONE tensor, ssm_ba, interleaved by key head; the
+// engine reads them as two.  A row is whole blocks of any quantization, so a row is copied as it is.
+Dev Engine::upload_row_pick(const TensorInfo* t, const std::string& name, int64_t n_in, const std::vector<int>& rows) {
+    if (!t) throw std::runtime_error("the GGUF has no tensor " + name);
+    if ((int64_t) t->shape[0] != n_in || !kernels::native_mmvq_supported((int) t->type))
+        throw std::runtime_error(t->name + " is " + shape_of(*t) + " of a type this engine cannot read a row of");
+    const uint64_t n_rows = t->elements() / std::max<uint64_t>(t->shape[0], 1);
+    for (int r : rows)
+        if (r < 0 || (uint64_t) r >= n_rows) throw std::runtime_error(t->name + " has no row " + std::to_string(r));
+    const size_t row = strata::quant::row_bytes((int) t->type, n_in), out = row * rows.size();
+    if (home(*t).payload(*t) != row * (size_t) n_rows) throw std::runtime_error(t->name + ": its rows are not whole blocks");
+    const Dev d{dense_ ? dense_ + dense_at_ : nullptr, t->type, (int) n_in, (int) rows.size()};
+    dense_at_ += pad(out) + kTail;
+    if (dense_) {
+        if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+        const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+        std::vector<uint8_t> buf(out);
+        for (size_t i = 0; i < rows.size(); ++i) std::memcpy(buf.data() + i * row, src + (size_t) rows[i] * row, row);
+        h2d(d.p, buf.data(), out);
+        if (d.type != kTypeF32 && d.type != kTypeBF16) mats_.push_back(d);   // (the second pass's)
+    }
     return d;
 }
 
