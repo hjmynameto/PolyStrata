@@ -8209,6 +8209,12 @@ class Service:
                 # never ran for it, and a cut by max tokens would only meet the same cap again.
                 done["unread_tool_markup"] = {"reason": "cut_off", "chars": 0}
         yield "done", done
+        info = getattr(self.engine, "info", None) or {}
+        if (self.warm_start and self.warm_ids and "pinned_tokens" in info
+                and not getattr(self.engine, "batch", False) and not self.pin_path().is_file()):
+            # A request can replace the kept system/tools prefix. Once its reply is complete, warm and pin the new
+            # prefix while idle; the next request preempts this read and will schedule it again if still needed.
+            self.start_warm()
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):

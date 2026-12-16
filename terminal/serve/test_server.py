@@ -2027,6 +2027,22 @@ class WarmStart(unittest.TestCase):
         self.assertNotEqual(new, kept)
         self.assertEqual(ids[:len(new)], new)
 
+    def test_changed_start_is_pinned_after_the_request(self):
+        engine = PinningEngine(self.tok, "ok", max_context=1 << 20)
+        svc = self.service(engine)
+        first = self.prompt("S" * 3000)
+        second = self.prompt("T" * 3000)
+        with contextlib.redirect_stdout(io.StringIO()):
+            list(svc.run(first, False, self.TOOLS, 4, {}, threading.Event()))
+            join_warm_read()
+            first_pin = next(self.dir.glob("strata-m.warm-start-*.bin"))
+            list(svc.run(second, False, self.TOOLS, 4, {}, threading.Event()))
+            join_warm_read()
+        pins = list(self.dir.glob("strata-m.warm-start-*.bin"))
+        self.assertEqual(len(pins), 1)
+        self.assertNotEqual(pins[0], first_pin)
+        self.assertEqual([action for action, _ in engine.sessions], ["save", "pin", "save", "pin"])
+
     def test_what_is_not_kept(self):
         self.ask(self.prompt("S" * 100))                        # short
         self.ask(self.prompt("S" * 3000), tools=None)           # no tools
