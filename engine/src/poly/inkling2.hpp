@@ -46,6 +46,7 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     size_t extra_bytes() const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
+    void save_extra_only(uint8_t* dst) override;
     void alloc_caches() override;
     void assign_scratch() override;
     // A call of a few tokens keeps a scratch of its own, and a prompt batch's is lent to the expert cache between

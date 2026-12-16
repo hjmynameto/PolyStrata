@@ -4106,6 +4106,29 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
     }
 }
 
+// The burst's copy of the window rows (Engine::burst_window): what load_extra() gives back when a burst is only
+// partly kept.  Same layout as load_extra() reads: each window slot's keys, then its values, keep_ rows each, the
+// places of positions before the start zeroed.  Without this override the copy stays zeros, and a partly kept
+// burst writes zeros over the last keep_ positions of every window layer (the same fault as issue #743 for Gemma 4).
+void Inkling2::save_extra_only(uint8_t* dst) {
+    if (!dst) return;
+    const size_t row = kv_row();
+    for (const Slot& s : slots_) {
+        if (!blocks_[(size_t) s.il].swa) continue;
+        for (const uint16_t* cache : {s.keys, s.vals}) {
+            std::memset(dst, 0, (size_t) keep_ * row);
+            if (cache)
+                window_runs(pos_, [&](size_t place, size_t at, size_t m) {
+                    ck(cudaMemcpyAsync(dst + place * row, (const uint8_t*) cache + at * row, m * row,
+                                       cudaMemcpyDeviceToHost, cs(st_)),
+                       "save extra");
+                });
+            dst += (size_t) keep_ * row;
+        }
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "save extra");
+}
+
 void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
     const size_t row = kv_row();
     for (const Slot& s : slots_) {
