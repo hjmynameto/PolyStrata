@@ -268,6 +268,7 @@ struct Options {
     std::string loop_adapter;     ///< Qwen4: opt-in Looped Qwen4 sidecar path (dir or .safetensors; empty = off)
     int loop_passes = 0;          ///< Qwen4: override loop pass count T (--loop-passes / --loop-depth; 0 = adapter default)
     std::string loopcd_ref;       ///< Qwen4: LoopCD-Hidden reference ("first" or "prev"; empty = adapter default)
+    std::vector<std::string> loras;  ///< opt-in GGUF LoRA adapters (`--lora PATH[:SCALE]`, repeatable for hot-swap)
     int prompt_int8 = -1;         ///< Inkling 2 / Gemma 4 / Qwen4: prompt products on int8 tensor cores, as on Ampere,
                                   ///< on Turing and AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing
                                   ///< off, AMD on); 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
@@ -312,13 +313,30 @@ struct Names {
     const char* other[2];
 };
 
+struct LoraBinding;
+struct LoraHostBundle;
+
 /// A tensor in VRAM in its GGUF form.  n_in is the contiguous axis.
 struct Dev {
     void* p = nullptr;
     uint32_t type = 0;
     int n_in = 0, n_out = 0;
     float scale = 1.0f;   ///< on the product: an NVFP4 matrix's global scale (Engine::global_scale())
+    const LoraBinding* lora = nullptr;   ///< optional bound GGUF LoRA adapter(s); null = zero overhead (kept before `planar` so aggregate inits of the first six fields stay valid)
     bool planar = false;  ///< Metal opt-in: repacked in-place to 128-bit aligned Planar Q8_0 (STRATA_METAL_PLANAR_Q8=1)
+};
+
+/// One VRAM-resident BF16 LoRA (A, B) pair attached to a base `Dev` weight.
+struct LoraDevSlot {
+    int adapter_idx = 0;
+    Dev a;                         ///< BF16 [n_in, rank]
+    Dev b;                         ///< BF16 [rank, n_out]
+    float alpha_over_r = 1.0f;
+    const float* d_scale = nullptr;   ///< points into Engine::d_lora_scales_[adapter_idx]
+};
+
+struct LoraBinding {
+    std::vector<LoraDevSlot> slots;
 };
 
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
@@ -395,7 +413,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 26;
+constexpr uint32_t kPolyEngineAbiRev = 27;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -728,6 +746,14 @@ public:
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
 
     const Stats& stats() const;
+    /// Number of loaded GGUF LoRA adapters (`--lora`).
+    int lora_count() const { return (int) lora_scales_.size(); }
+    /// Current runtime scale of adapter `i` (host mirror); 0 when out of range.
+    float lora_scale(int i) const { return (i >= 0 && i < (int) lora_scales_.size()) ? lora_scales_[(size_t) i] : 0.0f; }
+    /// Hot-swap an adapter's runtime scale (e.g. 1.0 <-> 0.0) via a synchronized 4-byte H2D copy with zero CUDA
+    /// graph recapture. Must be called at request boundaries between inference calls; callers switching adapters
+    /// mid-conversation should reset/invalidate KV and recurrent state generated under the prior scale.
+    void set_lora_scale(int adapter_idx, float scale);
     /// Between requests, and once after the load: of the experts the card has, the pages of the half used most
     /// lately leave this process's working set (after the load only under Options::ram_experts_mib), and so do the
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
@@ -1440,6 +1466,11 @@ protected:
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    /// Apply any GGUF LoRA adapter(s) bound to `w`: `y += (alpha / r) * (*d_scale) * (x @ A^T) @ B^T`.
+    void apply_lora(const Dev& w, const float* x, float* y, int n, int rows_per_x = 0, bool preserve_mqx = false);
+    void load_loras();
+    void bind_lora(const std::string& phys_name, const std::string& canonical_name, Dev& d);
+    void finish_loras();
     /// Products of one x, nothing writing x between them: in the scope a prompt's lin() quantizes x once for the
     /// products of one type (SYCL: Mmq::quantize() writes the same halves each time, so the same bits).  Scopes nest.
     /// STRATA_SYCL_QUANTIZE_ONCE=0: each product quantizes x, as before.
@@ -2710,6 +2741,20 @@ protected:
     void build_cold_lut(size_t budget_bytes = SIZE_MAX, const std::vector<std::pair<int, int>>* only_experts = nullptr);
     bool has_cold_lut(int il, int e) const;
     bool attach_cold_lut(int il, int e, CpuExpert& ce);
+
+    // GGUF LoRA sidecar state (`--lora PATH[:SCALE]`, zero overhead when opt_.loras is empty).
+    std::mutex lora_scale_m_;                         ///< serializes request-boundary set_lora_scale() updates
+    std::vector<float> lora_scales_;                  ///< host mirror of per-adapter runtime scales
+    float* d_lora_scales_ = nullptr;                  ///< device scales read by lora_scale_add() inside CUDA graphs
+    float* lora_tmp_ = nullptr;                       ///< scratch [lora_scratch_rows_, lora_max_rank_] for h = x @ A^T
+    float* lora_out_ = nullptr;                       ///< scratch [lora_scratch_rows_, lora_max_out_] for dy = h @ B^T
+    int lora_scratch_rows_ = 0;
+    int lora_max_rank_ = 0;
+    int lora_max_out_ = 0;
+    int lora_bound_tensors_ = 0;
+    size_t lora_vram_bytes_ = 0;
+    std::unique_ptr<LoraHostBundle> lora_hosts_;      ///< parsed host adapters during load(); released in finish_loras()
+    std::map<std::string, LoraBinding> lora_bindings_;  ///< stable pointers attached to `Dev::lora` during Pass 2
 
     // Opt-in row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1, CUDA SM89+).
     bool hc_fp8_on_ = false;

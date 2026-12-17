@@ -323,6 +323,9 @@ void moe_sum_half(const void* x, const float* w, float* acc, int n, int n_used, 
 #endif
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
+/// y[i] += dy[i] * alpha_over_r * (*d_scale) — reads *d_scale from device memory so hot-swapping
+/// adapter scales (1.0 <-> 0.0) works inside captured CUDA graphs with zero recapture.
+void lora_scale_add(const float* dy, float alpha_over_r, const float* d_scale, float* y, int n, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read
 /// and write too, and a kernel's copy to or from it has none of the wait that a copy engine's has on Windows,
 /// some 25 microseconds between it and the launches beside it.

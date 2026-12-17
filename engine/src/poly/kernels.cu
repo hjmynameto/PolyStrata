@@ -4501,6 +4501,19 @@ void axpy(const float* x, float a, float* acc, int n, bool add, void* stream) {
     axpy_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, a, acc, n, add);
 }
 
+__global__ void lora_scale_add_kernel(const float* __restrict__ dy, float alpha_over_r,
+                                      const float* __restrict__ d_scale, float* __restrict__ y, int n) {
+    const float mult = alpha_over_r * (*d_scale);
+    if (mult == 0.0f) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = fmaf(dy[i], mult, y[i]);
+}
+
+void lora_scale_add(const float* dy, float alpha_over_r, const float* d_scale, float* y, int n, void* stream) {
+    if (n <= 0 || !d_scale) return;
+    lora_scale_add_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(dy, alpha_over_r, d_scale, y, n);
+}
+
 __global__ void gather_pieces_kernel(const GatherPiece* __restrict__ p, int n) {
     for (int i = blockIdx.y; i < n; i += gridDim.y) {
         const uint4* src = (const uint4*) p[i].src;
