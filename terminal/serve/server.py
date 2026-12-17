@@ -747,7 +747,19 @@ class MockEngine:
         # after a tool result -- and with the default behaviour one extra request shifts every later
         # reply, so a run looks like a model that simply chose differently.
         self.cycle = bool(cycle)
+        self._lora_scales = [1.0]
         self.last_prompt: list[int] = []
+
+    def lora_state(self) -> dict:
+        return {"status": "ok", "count": len(self._lora_scales), "scales": list(self._lora_scales)}
+
+    def lora_set(self, idx: int, scale: float) -> dict:
+        if not (0 <= idx < len(self._lora_scales)):
+            raise ValueError("adapter index out of range")
+        if not (0.0 <= scale <= 4.0):
+            raise ValueError("scale must be in [0,4]")
+        self._lora_scales[idx] = float(scale)
+        return {"status": "ok", "index": idx, "scale": float(scale)}
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_prompt = list(ids)
@@ -4428,6 +4440,55 @@ class StrataEngine:
     def unpin_slot(self, name: str | None = None, unlink: bool = False) -> dict:
         arg = "" if not name else (f"{name} unlink=1" if unlink else name)
         return self.session_file("unpin", arg)
+
+    def lora_state(self) -> dict:
+        if not self.alive():
+            return {"status": "not_loaded"}
+        with self._exclusive_control():
+            return self._lora_cmd("LORA?")
+
+    def lora_set(self, idx: int, scale: float) -> dict:
+        if not self.alive():
+            return {"status": "not_loaded"}
+        with self._exclusive_control():
+            return self._lora_cmd(f"LORA {int(idx)} {float(scale):g}")
+
+    def _lora_cmd(self, cmd: str) -> dict:
+        wlock = getattr(self, "wlock", None)
+        try:
+            with (wlock if wlock is not None else contextlib.nullcontext()):
+                self.proc.stdin.write(cmd + "\n")
+                self.proc.stdin.flush()
+        except OSError:
+            raise self._engine_died() from None
+        deadline = time.monotonic() + 10.0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise self._silent(f"the engine did not answer {cmd} within 10 s")
+            try:
+                line = self.lines.get(timeout=min(left, 1.0))
+            except queue.Empty:
+                if not self.alive():
+                    raise self._engine_died() from None
+                continue
+            if line is None:
+                raise self._engine_died()
+            text = line.strip()
+            if text.startswith("ERR LORA busy"):
+                raise RuntimeError("busy")
+            if text.startswith("ERR expected"):
+                return {"status": "unsupported"}
+            if text.startswith("ERR"):
+                raise ValueError(text[4:].strip())
+            if text.startswith("LORAS "):
+                parts = text.split()
+                n = int(parts[1])
+                scales = [float(x) for x in parts[2:]]
+                return {"status": "ok", "count": n, "scales": scales}
+            if text.startswith("LORA_OK "):
+                parts = text.split()
+                return {"status": "ok", "index": int(parts[1]), "scale": float(parts[2])}
 
     def flush_cache(self, timeout_ms: int = 2500) -> dict:
         """Persist completed conversations resident in VRAM/RAM to disk and drain async writers.
@@ -8350,6 +8411,57 @@ class Service:
                 eng._ctl_held = False
                 ctl.release()
 
+    def _lora_locks(self):
+        """Per-engine locks a request holds while it runs (the same ones flush_cache takes)."""
+        engines = getattr(self.engine, "engines", None)
+        if engines is None:
+            return [self.fifo]
+        run_locks = getattr(self.engine, "run_locks", None)
+        return [run_locks[i] if (run_locks is not None and i < len(run_locks)) else self.fifo for i in range(len(engines))]
+
+    def lora_state(self) -> dict:
+        """GET /v1/lora. A running request owns the engine's output lines (PP / T / DONE); reading them
+        here would swallow them and hang that request. So while one runs, answer with the last known state."""
+        if not self.loaded():
+            return {"status": "not_loaded"}
+        lock = self._lora_locks()[0]
+        if not lock.acquire(blocking=False):
+            last = getattr(self, "_lora_last", None)
+            return dict(last) if last else {"status": "busy"}
+        try:
+            engines = getattr(self.engine, "engines", None)
+            out = engines[0].lora_state() if engines is not None else self.engine.lora_state()
+        finally:
+            lock.release()
+        if out.get("status") == "ok":
+            self._lora_last = dict(out)
+        return out
+
+    def lora_set(self, idx, scale) -> dict:
+        if not self.loaded():
+            return {"status": "not_loaded"}
+        locks = self._lora_locks()
+        taken = []
+        try:
+            for lock in locks:
+                if not lock.acquire(blocking=False):
+                    raise RuntimeError("busy")
+                taken.append(lock)
+            engines = getattr(self.engine, "engines", None)
+            if engines is not None:
+                results = [eng.lora_set(idx, scale) for eng in engines]
+                out = {"status": "ok", "adapters": results}
+            else:
+                out = self.engine.lora_set(idx, scale)
+        finally:
+            for lock in taken:
+                lock.release()
+        last = dict(getattr(self, "_lora_last", None) or {})
+        if out.get("status") == "ok" and isinstance(last.get("scales"), list) and 0 <= int(idx) < len(last["scales"]):
+            last["scales"][int(idx)] = float(scale)
+            self._lora_last = last
+        return out
+
     def flush_cache(self, timeout_ms: int = 2500) -> dict:
         """POST /v1/cache/flush: flush completed VRAM/RAM conversations and async prefix/conv
         disk writers within `timeout_ms`. Never interrupts active inference; skips active slots."""
@@ -12199,6 +12311,9 @@ def make_handler(svc: Service):
                         slots = [{"id": 0, "n_ctx": svc.reported_ctx(), "is_processing": busy,
                                   "n_prompt_tokens": in_use}]
                     self._json(200, slots if loaded else [])
+            elif path == "/v1/lora":
+                if self._authorized():
+                    self._json(200, svc.lora_state())
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
@@ -12362,6 +12477,27 @@ def make_handler(svc: Service):
                         self._json(200, svc.vram(r, d))
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/lora":
+                    if not self._own_page("LoRA scales can be changed"):
+                        return
+                    idx = req.get("index")
+                    scale = req.get("scale")
+                    if not isinstance(idx, int) or isinstance(idx, bool):
+                        self._json(422, {"error": {"type": "invalid_request_error", "message": "index must be an integer"}})
+                        return
+                    if not isinstance(scale, (int, float)) or isinstance(scale, bool) or not (0 <= scale <= 4):
+                        self._json(422, {"error": {"type": "invalid_request_error", "message": "scale must be a number in [0,4]"}})
+                        return
+                    try:
+                        self._json(200, svc.lora_set(idx, scale))
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    except RuntimeError as e:
+                        if str(e) == "busy":
+                            self._json(409, {"error": {"type": "busy", "message": str(e)}})
+                        else:
+                            raise
                     return
                 if path == "/v1/cache/flush":
                     if not self._own_page("cached conversations can be flushed"):
