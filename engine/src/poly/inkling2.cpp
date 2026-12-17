@@ -2415,6 +2415,9 @@ bool Inkling2::control_ffn_row(const float* msg, const Ctrl& c, const Block& B, 
 bool Inkling2::project(const Block& B, const float* const* x, int n, bool quantized, bool* extras) {
     if (extras) *extras = false;
     if (n >= kStageRows) return false;
+    // A GGUF LoRA on any of the five goes through lin() (apply_lora); the merged launches below read the
+    // matrices' bytes directly and would skip it.
+    if (B.wq.lora || B.wk.lora || B.wv.lora || B.rel.lora || B.gate.lora) return false;
     const Dev* w[5] = {&B.wq, &B.wk, &B.wv, &B.rel, &B.gate};
     float* y[5] = {q_, kraw_, vraw_, rr_, gate_};
     const int from[5] = {0, 1, 2, 0, 0};
